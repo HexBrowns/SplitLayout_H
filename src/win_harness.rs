@@ -15,16 +15,21 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::app::{self, with_app, App, Frame, Mouse, MAIN_FRAME};
+use crate::app::{self, with_app, App, Frame, Mouse, PaneOp, MAIN_FRAME};
 use crate::check;
 use crate::drag;
-use crate::frame::{self, FrameKind};
+use crate::fullscreen;
+use crate::frame::{self, ButtonKind, FrameKind};
+use crate::help;
 use crate::host::{self, h, raw};
-use crate::model::{self, Dock, Layout, Node, Rect, Target};
-use crate::store::Store;
+use crate::menu;
+use crate::model::{self, Dock, Node, Rect, Target};
+use crate::store::{self, Store};
+use crate::tooltip;
+use aviutl2::generic::EditState;
 
 const ORIGIN: i32 = -20000;
 
@@ -54,6 +59,14 @@ unsafe extern "system" fn fake_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn test_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("split_layout_h_harness_{}", std::process::id()))
+}
+
+fn store_file() -> std::path::PathBuf {
+    test_dir().join("layouts.json")
 }
 
 fn register_fake_class() {
@@ -148,23 +161,8 @@ impl Harness {
             let _ = SetParent(frame, Some(main));
             let mut store = store.unwrap_or_default();
             store.current.main = root.clone();
-            app::install(App {
-                main_window: raw(main),
-                store,
-                writable: false,
-                frames: vec![Frame {
-                    hwnd: raw(frame),
-                    kind: FrameKind::Main,
-                    root,
-                    maximized: None,
-                    layout: Layout::default(),
-                    tabs: Vec::new(),
-                }],
-                embedded: Default::default(),
-                seen: Default::default(),
-                mouse: Mouse::None,
-                suspended: false,
-            });
+            let frames = vec![Frame::new(raw(frame), FrameKind::Main, root)];
+            app::install(App::new(raw(main), store, true, store_file(), frames));
             assert!(host::hook_main(main));
             host::install_win_event();
             let _ = SetWindowPos(frame, None, 0, 0, 1580, 860, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -342,6 +340,8 @@ impl Drop for Harness {
             let floats: Vec<isize> = with_app(|a| a.frames.iter().filter(|f| f.kind == FrameKind::Float).map(|f| f.hwnd).collect()).unwrap_or_default();
             host::uninstall(Some(self.main));
             drag::destroy_overlay();
+            help::destroy();
+            tooltip::destroy_all();
             for f in floats {
                 let _ = DestroyWindow(h(f));
             }
@@ -679,11 +679,11 @@ fn s_float_and_switch() {
     assert_ok("別窓を閉じる");
 
     // 配置を 2 つ保存して 30 回切り替える
-    app::save_as("L1");
+    app::save_as("L1").unwrap();
     let a = hz.root().pane_of("A").unwrap();
     app::add_window(hz.panel("F"), hz.frame, Target::Pane(a), Dock::Bottom);
     pump();
-    app::save_as("L2");
+    app::save_as("L2").unwrap();
     for i in 0..30 {
         app::switch_to(i % 2);
         pump();
@@ -716,6 +716,7 @@ fn s_load() {
     assert_ok("60 枚を足した");
     let started = Instant::now();
     let steps = 300;
+    let popups = crate::menu::popups();
     for step in 0..steps {
         let root = hz.root();
         let keys = root.titles();
@@ -766,6 +767,14 @@ fn s_load() {
             }
         }
         assert_ok(&format!("負荷 {step} 手目"));
+        // 狭い区画でも、ボタンは 24x24 のまま。押せる幅の無いタブは載せない
+        let bad = with_app(|a| {
+            let m = frame::metrics(hz.frame);
+            let f = &a.frames[0];
+            f.buttons.iter().any(|b| b.rect.w() < m.button) || f.tabs.iter().any(|t| t.rect.is_empty())
+        });
+        assert_eq!(bad, Some(false), "負荷 {step} 手目: 狭い区画のボタンかタブ");
+        assert_eq!(crate::menu::popups(), popups, "負荷 {step} 手目: タブを押したつもりがメニューのボタン");
     }
     let per = started.elapsed() / steps;
     let n_panes = hz.root().panes().len();
@@ -798,6 +807,911 @@ fn s_load() {
     assert!(o.x < -10000, "テストの窓が画面の中に出ている");
 }
 
+fn button(frame: HWND, pane: u64, want: fn(&ButtonKind) -> bool) -> Option<Rect> {
+    with_app(|a| a.frame(raw(frame))?.buttons.iter().find(|b| b.pane == pane && want(&b.kind)).map(|b| b.rect)).flatten()
+}
+
+fn is_close(k: &ButtonKind) -> bool {
+    matches!(k, ButtonKind::Close(_))
+}
+
+fn previous_titles() -> Option<Vec<String>> {
+    with_app(|a| a.store.previous.as_ref().map(|p| p.titles())).flatten()
+}
+
+fn banner() -> i32 {
+    with_app(|a| a.frames[0].banner).unwrap()
+}
+
+/// 直前の配置（切り替え・× ・別窓の × の前に覚え、行き来できる）と、見出しのボタン
+fn s_previous_and_buttons() {
+    let hz = Harness::new(base_layout(), None, &BASE);
+    assert!(previous_titles().is_none(), "起動の復元では書かない");
+    app::restore_previous();
+    pump();
+    assert_eq!(hz.root().titles(), base_layout().titles(), "直前の配置が無いときは何もしない");
+
+    // 区画ごとにメニューと広げるボタン、前のタブに ×。どれも 24x24 以上
+    let panes: Vec<u64> = hz.root().panes().iter().map(|p| p.id).collect();
+    let m = frame::metrics(hz.frame);
+    assert!(m.button >= 24 * m.dpi as i32 / 96 && m.header >= 24 * m.dpi as i32 / 96);
+    assert_eq!(m.gap, (8 * m.dpi as i32 + 48) / 96, "区切りの幅");
+    for p in &panes {
+        for want in [
+            (|k: &ButtonKind| matches!(k, ButtonKind::Menu)) as fn(&ButtonKind) -> bool,
+            |k| matches!(k, ButtonKind::Maximize),
+            is_close,
+        ] {
+            let r = button(hz.frame, *p, want).expect("ボタンが無い");
+            assert!(r.w() >= m.button && r.h() >= m.button, "{r:?}");
+        }
+        assert!(button(hz.frame, *p, |k| matches!(k, ButtonKind::TabList)).is_none(), "収まるのに一覧のボタン");
+    }
+
+    // メニューのボタンと、区画の空いた所の右クリックはメニューを出す
+    let before = crate::menu::popups();
+    hz.click(button(hz.frame, panes[0], |k| matches!(k, ButtonKind::Menu)).unwrap().center());
+    assert_eq!(crate::menu::popups(), before + 1, "メニューのボタン");
+
+    // × の上で押して外で離すと何もしない。同じ × の上で離すと外れる
+    let a = hz.root().pane_of("A").unwrap();
+    let x = button(hz.frame, a, is_close).unwrap().center();
+    hz.drag(x, (x.0, x.1 + 100));
+    assert!(hz.root().contains("A"));
+    hz.click(x);
+    assert!(!hz.root().contains("A") && !hz.is_embedded(hz.panel("A")), "× で外れない");
+    assert!(previous_titles().unwrap().contains(&"A".to_string()), "外す前の配置を覚えていない");
+    assert_ok("× で外す");
+
+    // 戻す → 戻す前（A の無い配置）が次の直前の配置になる
+    send(hz.frame, app::WM_APP_RESTORE, 0, LPARAM(0));
+    pump();
+    assert!(hz.root().contains("A") && hz.is_embedded(hz.panel("A")), "直前の配置に戻らない");
+    assert!(!previous_titles().unwrap().contains(&"A".to_string()));
+    assert_ok("直前の配置に戻す");
+    app::restore_previous();
+    pump();
+    assert!(!hz.root().contains("A"), "もう 1 回で行き来できない");
+    app::restore_previous();
+    pump();
+    assert!(hz.root().contains("A"));
+    assert!(store::load(&store_file()).store.previous.is_some(), "直前の配置がファイルに無い");
+
+    // 別窓の × の直前を覚える
+    app::open_saved_or_new_float(true);
+    pump();
+    let float = with_app(|a| a.frames.iter().find(|f| f.kind == FrameKind::Float).map(|f| f.hwnd)).flatten().unwrap();
+    let from = hz.root().pane_of("B").unwrap();
+    app::move_tab("B", from, drag::Drop { frame: float, target: Target::Root, dock: Dock::Center });
+    pump();
+    send(h(float), WM_CLOSE, 0, LPARAM(0));
+    pump();
+    let prev = with_app(|a| a.store.previous.clone()).flatten().unwrap();
+    assert_eq!(prev.windows.len(), 1, "閉じる前の別窓を覚えていない");
+    assert_eq!(prev.windows[0].root.titles(), vec!["B"]);
+    app::restore_previous();
+    pump();
+    assert_eq!(with_app(|a| a.frames.len()), Some(2), "別窓が戻らない");
+    assert!(hz.is_embedded(hz.panel("B")));
+    assert_ok("別窓を戻す");
+
+    // 配置の切り替えの直前も覚える
+    let before = hz.root().titles();
+    app::save_as("切り替え先").unwrap();
+    app::remove_key("C", None);
+    pump();
+    app::switch_to(0);
+    pump();
+    assert!(!previous_titles().unwrap().contains(&"C".to_string()));
+    assert_eq!(hz.root().titles(), before);
+
+    // 本体が閉じる途中は書かない
+    let kept = previous_titles();
+    send(hz.main, WM_CLOSE, 0, LPARAM(0));
+    app::remember_previous_for_test();
+    assert_eq!(previous_titles(), kept);
+    pump_for(1400);
+
+    // 広げるボタンと、ボタンの上の 2 回押し（ダブルクリック）
+    let a = hz.root().pane_of("A").unwrap();
+    let max = button(hz.frame, a, |k| matches!(k, ButtonKind::Maximize)).unwrap().center();
+    hz.click(max);
+    assert_eq!(with_app(|x| x.frames[0].maximized), Some(Some(a)));
+    assert_ok("広げるボタン");
+    let max = button(hz.frame, a, |k| matches!(k, ButtonKind::Maximize)).unwrap().center();
+    hz.click(max);
+    assert_eq!(with_app(|x| x.frames[0].maximized), Some(None), "広げた区画を戻す");
+    // 戻した配置でも、広げたときのボタンの位置（枠の右上）には右上の区画のボタンがある。
+    // そこの 2 回押し（1 回目の押下と、続く WM_LBUTTONDBLCLK）は、広げて戻す
+    hz.click(max);
+    assert!(with_app(|x| x.frames[0].maximized).flatten().is_some(), "1 回目の押下で広げる");
+    send(hz.frame, WM_LBUTTONDBLCLK, 1, lp(max.0, max.1));
+    send(hz.frame, WM_LBUTTONUP, 0, lp(max.0, max.1));
+    pump();
+    assert_eq!(with_app(|x| x.frames[0].maximized), Some(None), "2 回押しで 2 回切り替わる");
+    assert_ok("広げるボタンの 2 回押し");
+
+    // 裏のタブのダブルクリックでは外れない
+    let c = hz.tab_rect("C");
+    if hz.root().contains("C") {
+        hz.click(c.center());
+        send(hz.frame, WM_LBUTTONDBLCLK, 1, lp(c.center().0, c.center().1));
+        send(hz.frame, WM_LBUTTONUP, 0, lp(c.center().0, c.center().1));
+        pump();
+        assert!(hz.root().contains("C"));
+    }
+}
+
+/// 今の配置の内容（区画の番号を除く）
+fn current_set() -> store::LayoutSet {
+    with_app(|a| a.current_set()).unwrap()
+}
+
+fn history() -> Vec<store::Named> {
+    with_app(|a| a.store.history.clone()).unwrap()
+}
+
+/// 配置の履歴（v0.7.0）: 6 回の操作で 5 件、右クリックの子メニューから選んで戻す
+fn s_layout_history() {
+    let hz = Harness::new(base_layout(), None, &BASE);
+    app::scan(false);
+    pump();
+    menu::show(hz.frame, 5, 5);
+    assert_eq!(menu::last_history_menu(), Some((true, Vec::new())), "履歴が無い間は灰色");
+
+    // 操作を 6 回続ける（タブを外す 5 回と、別窓を閉じる 1 回）
+    for t in ["A", "B", "C", "D", "E"] {
+        app::remove_key(t, None);
+        pump();
+    }
+    let float = app::open_float(None, Node::default()).unwrap();
+    pump();
+    app::close_float(raw(float));
+    pump();
+    let list = history();
+    let names: Vec<&str> = list.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, [store::OP_CLOSE_FLOAT, "「E」を外す前", "「D」を外す前", "「C」を外す前", "「B」を外す前"]);
+    assert!(!list[4].layout.titles().contains(&"A".to_string()), "いちばん古い項目が捨てられていない");
+    let file = store::load(&store_file()).store;
+    assert_eq!(file.history.len(), store::HISTORY_MAX, "履歴がファイルに無い");
+    assert!(file.previous.unwrap().same_content(&list[0].layout), "previous が履歴の先頭でない");
+
+    // 子メニューの 3 番目を選ぶ
+    let before = current_set();
+    let third = list[2].layout.clone();
+    menu::choose_next(menu::ID_HISTORY + 2);
+    menu::show(hz.frame, 5, 5);
+    pump();
+    let (grayed, items) = menu::last_history_menu().unwrap();
+    assert!(!grayed && items.len() == 5, "{items:?}");
+    assert_eq!(items[2], "「D」を外す前: D、E");
+    assert!(current_set().same_content(&third), "3 番目の配置にならない");
+    assert!(hz.is_embedded(hz.panel("D")) && hz.is_embedded(hz.panel("E")));
+    let after = history();
+    assert_eq!(after.len(), 5);
+    assert_eq!(after[0].name, store::OP_RESTORE);
+    assert!(after[0].layout.same_content(&before), "戻す前の配置が先頭でない");
+    assert!(!after.iter().any(|n| n.layout.same_content(&third)), "選んだ項目が履歴に残っている");
+    assert_ok("履歴の 3 番目");
+
+    // 直前へ戻すと、選ぶ前になる
+    app::restore_previous();
+    pump();
+    assert!(current_set().same_content(&before), "選ぶ前の配置にならない");
+    assert!(history()[0].layout.same_content(&third));
+    assert_eq!(history().len(), 5);
+    assert_ok("履歴から直前へ戻す");
+
+    // 番号の外は何もしない
+    app::restore_history(store::HISTORY_MAX);
+    pump();
+    assert!(current_set().same_content(&before));
+
+    // 本体が閉じる途中は足さない
+    let kept = serde_json::to_string(&history()).unwrap();
+    send(hz.main, WM_CLOSE, 0, LPARAM(0));
+    app::remember_previous_for_test();
+    assert_eq!(serde_json::to_string(&history()).unwrap(), kept);
+    pump_for(1400);
+}
+
+/// v0.7.1: 交互の切り替えで履歴が重複しないこと、まとめて取り込むのは表示中の窓だけであること
+fn s_history_dedupe_and_visible_gather() {
+    let mut hz = Harness::new(base_layout(), None, &BASE);
+    app::scan(false);
+    pump();
+    // 2 つの配置を交互に切り替える
+    app::save_as("一").unwrap();
+    app::remove_key("A", None);
+    pump();
+    app::save_as("二").unwrap();
+    for i in [0, 1, 0, 1, 0, 1] {
+        app::switch_to(i);
+        pump();
+    }
+    let list = history();
+    assert_eq!(list.len(), 2, "同じ配置が重なっている: {:?}", list.iter().map(|n| &n.name).collect::<Vec<_>>());
+    assert!(!list[0].layout.same_content(&list[1].layout));
+    assert_eq!(list[0].name, store::OP_SWITCH);
+    assert_ok("交互の切り替え");
+
+    // 配置に無い分離の窓は F（と、外した A）。両方を非表示にすると「すべて取り込む」は灰色
+    let (a, f) = (hz.panel("A"), hz.panel("F"));
+    unsafe {
+        let _ = ShowWindow(a, SW_HIDE);
+        let _ = ShowWindow(f, SW_HIDE);
+    }
+    pump();
+    let at = hz.pane_body("D").center();
+    menu::show(hz.frame, at.0, at.1);
+    assert_eq!(menu::last_add_all_grayed(), Some(true), "表示中の窓が無いのに灰色でない");
+
+    // 表示中の窓を足すと選べる。取り込むのはその窓だけ
+    let g = hz.add_panel("G", false, 7);
+    pump();
+    menu::choose_next(menu::ID_ADD_ALL);
+    menu::show(hz.frame, at.0, at.1);
+    pump();
+    assert_eq!(menu::last_add_all_grayed(), Some(false));
+    assert!(hz.is_embedded(g) && hz.root().pane_of("G") == hz.root().pane_of("D"), "表示中の窓を取り込まない");
+    for (t, w) in [("A", a), ("F", f)] {
+        assert!(!hz.is_embedded(w) && !hz.root().contains(t), "非表示の窓 {t} を取り込んだ");
+    }
+    // 直に呼んでも非表示の窓は取り込まない
+    app::add_all(&[f], hz.frame, hz.root().pane_of("D"));
+    pump();
+    assert!(!hz.is_embedded(f) && !hz.root().contains("F"));
+    assert_ok("表示中の窓だけを取り込む");
+}
+
+/// 区切り: ダブルクリックで半分ずつ、ドラッグ中の Esc で始めたときの形へ、マウスを載せると色が変わる
+fn s_splitter_halve_and_escape() {
+    let hz = Harness::new(base_layout(), None, &BASE);
+    let split = || with_app(|a| *a.frames[0].layout.splitters.iter().find(|s| s.axis == model::Axis::Vertical).unwrap()).unwrap();
+    let sizes = || (hz.pane_body("A").h(), hz.pane_body("D").h());
+    let sp = split();
+    let (cx, cy) = sp.rect.center();
+
+    send(hz.frame, WM_MOUSEMOVE, 0, lp(cx, cy));
+    assert_eq!(with_app(|a| a.hover_splitter).flatten(), Some((raw(hz.frame), sp.id)), "載せた区切り");
+    send(hz.frame, frame_leave(), 0, LPARAM(0));
+    assert_eq!(with_app(|a| a.hover_splitter).flatten(), None);
+    assert!(!with_app(|a| a.user_touched).unwrap(), "載せただけでは操作にしない");
+
+    // ドラッグ中は枠が焦点を持ち、Esc は WM_KEYDOWN で受ける。離すと元の焦点へ戻る
+    let before = sizes();
+    unsafe {
+        let _ = SetFocus(Some(hz.panel("D")));
+    }
+    send(hz.frame, WM_LBUTTONDOWN, 1, lp(cx, cy));
+    assert_eq!(unsafe { GetFocus() }, hz.frame, "ドラッグの始めに焦点を移さない");
+    send(hz.frame, WM_MOUSEMOVE, 1, lp(cx, cy + 150));
+    assert_ne!(sizes(), before);
+    // 焦点が枠にある間は、キーの状態では取り消さない（二重に働かない）
+    frame::set_test_esc(true);
+    pump_for(100);
+    send(hz.frame, WM_MOUSEMOVE, 1, lp(cx, cy + 150));
+    frame::set_test_esc(false);
+    assert_ne!(sizes(), before);
+    send(hz.frame, WM_KEYDOWN, 0x1B, LPARAM(0));
+    assert_eq!(sizes(), before, "Esc のキーで取り消せない");
+    assert!(!frame::drag_timer_running());
+    assert_eq!(unsafe { GetFocus() }, hz.frame, "Esc を離すまでは焦点を持つ");
+    send(hz.frame, WM_KEYUP, 0x1B, LPARAM(0));
+    assert_eq!(unsafe { GetFocus() }, hz.panel("D"), "焦点が戻らない");
+    send(hz.frame, WM_LBUTTONUP, 0, lp(cx, cy + 150));
+    pump();
+    assert_eq!(sizes(), before);
+
+    // 焦点を移せていないドラッグの Esc（マウスは動かさない）: タイマーが拾う
+    send(hz.frame, WM_LBUTTONDOWN, 1, lp(cx, cy));
+    assert!(frame::drag_timer_running());
+    send(hz.frame, WM_MOUSEMOVE, 1, lp(cx, cy + 150));
+    assert_ne!(sizes(), before);
+    unsafe {
+        let _ = SetFocus(Some(hz.panel("D")));
+    }
+    frame::set_test_esc(true);
+    pump_for(150);
+    frame::set_test_esc(false);
+    assert_eq!(sizes(), before, "Esc で始めたときの形に戻らない");
+    assert!(matches!(with_app(|a| matches!(a.mouse, Mouse::None)), Some(true)));
+    assert!(!frame::drag_timer_running(), "タイマーが残っている");
+    send(hz.frame, WM_LBUTTONUP, 0, lp(cx, cy + 150));
+    pump();
+    assert_eq!(sizes(), before);
+    assert_ok("区切りのドラッグを Esc で取り消す");
+
+    // タブのドラッグ中の Esc
+    let d = hz.tab_rect("D").center();
+    let root = hz.root().titles();
+    send(hz.frame, WM_LBUTTONDOWN, 1, lp(d.0, d.1));
+    let focus = unsafe { GetFocus() };
+    assert_ne!(focus, hz.frame, "押しただけでは焦点を奪わない");
+    let to = hz.guide("A", Dock::Right);
+    send(hz.frame, WM_MOUSEMOVE, 1, lp(to.0, to.1));
+    assert_eq!(unsafe { GetFocus() }, hz.frame, "タブのドラッグで焦点を移さない");
+    send(hz.frame, WM_KEYDOWN, 0x1B, LPARAM(0));
+    send(hz.frame, WM_KEYUP, 0x1B, LPARAM(0));
+    assert_eq!(unsafe { GetFocus() }, focus, "焦点が戻らない");
+    send(hz.frame, WM_LBUTTONUP, 0, lp(to.0, to.1));
+    pump();
+    assert_eq!(hz.root().titles(), root);
+    assert_eq!(hz.root().pane_of("D"), hz.root().pane_of("E"), "取り消したのに動いた");
+    assert!(!frame::drag_timer_running());
+    assert_ok("タブのドラッグを Esc で取り消す");
+
+    // ダブルクリックで半分ずつにして保存
+    unsafe {
+        let _ = SetFocus(Some(hz.panel("D")));
+    }
+    hz.drag((cx, cy), (cx, cy + 150));
+    assert!(!frame::drag_timer_running(), "離したらタイマーを止める");
+    assert_eq!(unsafe { GetFocus() }, hz.panel("D"), "ドラッグの後に焦点が戻らない");
+    let (cx, cy) = split().rect.center();
+    hz.click((cx, cy));
+    send(hz.frame, WM_LBUTTONDBLCLK, 1, lp(cx, cy));
+    send(hz.frame, WM_LBUTTONUP, 0, lp(cx, cy));
+    pump();
+    let sp = split();
+    let upper = sp.rect.t - sp.span.t;
+    let lower = sp.span.b - sp.rect.b;
+    assert!((upper - lower).abs() <= 1, "半分ずつでない: {upper} {lower}");
+    assert_eq!(with_app(|a| a.frames[0].maximized), Some(None), "区切りのダブルクリックで区画が広がった");
+    match store::load(&store_file()).store.current.main {
+        Node::Split(s) => assert!((s.ratio - 0.5).abs() < 0.01, "保存した割合 {}", s.ratio),
+        other => panic!("{other:?}"),
+    }
+    assert_ok("区切りのダブルクリック");
+}
+
+fn frame_leave() -> u32 {
+    windows::Win32::UI::Controls::WM_MOUSELEAVE
+}
+
+/// 保存の失敗の帯と、省略されたタブのツールチップ、タブの一覧
+fn s_save_failure_and_overflow() {
+    let hz = Harness::new(base_layout(), None, &BASE);
+    assert_eq!(banner(), 0);
+    let full = hz.pane_body("D").b;
+    // ファイルの下には書けない
+    std::fs::create_dir_all(test_dir()).unwrap();
+    let blocker = test_dir().join("blocker");
+    std::fs::write(&blocker, "x").unwrap();
+    with_app(|a| a.store_path = blocker.join("layouts.json"));
+    let e = app::save_as("失敗する").unwrap_err();
+    assert!(e.contains("配置を保存できません") && e.contains("layouts.json") && e.contains("確かめてください"), "{e}");
+    assert!(app::overwrite(0).is_err());
+    pump();
+    let m = frame::metrics(hz.frame);
+    assert_eq!(banner(), m.banner, "帯が出ない");
+    assert_eq!(hz.pane_body("D").b, full - m.banner, "区画が帯の分だけ縮まない");
+    let (n, texts) = tooltip::registered(hz.frame);
+    assert!(n == texts.len() && texts.iter().any(|t| t.contains("配置を保存できません")), "{n} {texts:?}");
+    assert_ok("保存の失敗");
+    with_app(|a| a.store_path = store_file());
+    app::save_as("成功する").unwrap();
+    pump();
+    assert_eq!(banner(), 0, "成功で帯が消えない");
+    assert_eq!(hz.pane_body("D").b, full);
+    assert_eq!(tooltip::registered(hz.frame).0, 0);
+    assert_ok("保存の成功");
+    drop(hz);
+
+    // 長い名前のタブ 30 枚: 一覧のボタンが出て、選ぶと見える位置へ送る。省略したタブはツールチップに全文
+    let titles: Vec<String> = (0..30).map(|i| format!("とても長い名前のパネル その {i:02}")).collect();
+    let mut root = Node::default();
+    for t in &titles {
+        root.insert(Target::Root, t, Dock::Center);
+    }
+    let pane = root.pane_of(&titles[0]).unwrap();
+    root.set_active(pane, 0);
+    let hz = Harness::new(root, None, &[]);
+    let pane = hz.root().pane_of(&titles[0]).unwrap();
+    let list = button(hz.frame, pane, |k| matches!(k, ButtonKind::TabList)).expect("一覧のボタンが無い");
+    assert!(button(hz.frame, pane, |k| matches!(k, ButtonKind::Menu)).is_some_and(|r| r.l >= list.r), "メニューのボタンの幅が残らない");
+    let tabs = with_app(|a| a.frames[0].tabs.clone()).unwrap();
+    assert!(tabs.iter().all(|t| t.rect.r <= list.l), "タブがボタンに重なる");
+    assert!(tabs.iter().any(|t| t.truncated));
+    let (n, texts) = tooltip::registered(hz.frame);
+    assert_eq!(n, tabs.iter().filter(|t| t.truncated).count(), "ツールチップの数");
+    assert!(texts.contains(&titles[0]));
+    for i in [29, 0, 15] {
+        app::select_tab(raw(hz.frame), pane, i);
+        pump();
+        let tabs = with_app(|a| a.frames[0].tabs.clone()).unwrap();
+        let t = tabs.iter().find(|t| t.index == i).unwrap_or_else(|| panic!("タブ {i} が見えない"));
+        assert!(button(hz.frame, pane, is_close).is_some_and(|r| r.r == t.rect.r), "タブ {i} が右端まで見えていない");
+    }
+    // 送って見えなくしてから、同じタブを選び直すと戻る
+    app::select_tab(raw(hz.frame), pane, 29);
+    pump();
+    let hd = with_app(|a| a.frames[0].layout.pane_box(pane).map(|p| p.header)).flatten().unwrap();
+    let seen = || with_app(|a| a.frames[0].tabs.iter().any(|t| t.index == 29)).unwrap();
+    for _ in 0..100 {
+        app::scroll_tabs(hz.frame, hd.l + 1, hd.t + 1, 120);
+    }
+    pump();
+    assert!(!seen(), "左端まで送っても右端のタブが見えている");
+    app::select_tab(raw(hz.frame), pane, 29);
+    pump();
+    assert!(seen(), "同じタブを選び直しても送られない");
+    assert_ok("タブの一覧");
+}
+
+/// 編集メニューの区画の操作と、保存した配置の名前の変更・並べ替え、分離した窓の取り込み、起動の後の操作
+fn s_pane_ops_and_saved() {
+    let hz = Harness::new(base_layout(), None, &BASE);
+    let op = |o: PaneOp| {
+        send(hz.frame, app::WM_APP_PANE_OP, o as usize, LPARAM(0));
+        pump();
+    };
+    // 対象が無ければ何もしない
+    unsafe {
+        let _ = SetFocus(None);
+    }
+    let before = hz.root().titles();
+    op(PaneOp::NextTab);
+    assert_eq!(hz.root().titles(), before);
+    assert_eq!(hz.active_of("B").as_deref(), Some("B"));
+    // 最後に押した区画（見出しの空いた所）
+    let b = hz.tab_rect("C");
+    hz.click((b.r + 20, b.center().1));
+    unsafe {
+        let _ = SetFocus(None);
+    }
+    op(PaneOp::NextTab);
+    assert_eq!(hz.active_of("B").as_deref(), Some("C"));
+    assert!(hz.visible(hz.panel("C")));
+    unsafe {
+        let _ = SetFocus(None);
+    }
+    op(PaneOp::PrevTab);
+    assert_eq!(hz.active_of("B").as_deref(), Some("B"));
+    // キーの焦点がある窓の区画が先
+    unsafe {
+        let _ = SetFocus(Some(hz.panel("D")));
+    }
+    op(PaneOp::NextTab);
+    assert_eq!(hz.active_of("D").as_deref(), Some("E"));
+    assert_eq!(hz.active_of("B").as_deref(), Some("B"));
+    unsafe {
+        let _ = SetFocus(Some(hz.panel("A")));
+    }
+    op(PaneOp::Maximize);
+    assert!(!hz.visible(hz.panel("B")), "区画を広げていない");
+    op(PaneOp::Maximize);
+    assert!(hz.visible(hz.panel("B")));
+    unsafe {
+        let _ = SetFocus(Some(hz.panel("A")));
+    }
+    op(PaneOp::MoveToNextPane);
+    assert_eq!(hz.root().pane_of("A"), hz.root().pane_of("B"), "次の区画へ移らない");
+    assert_eq!(hz.active_of("A").as_deref(), Some("A"));
+    assert_ok("区画の操作");
+
+    // 保存した配置の名前の変更と並べ替え
+    for n in ["一", "二", "三"] {
+        app::save_as(n).unwrap();
+    }
+    let names = || with_app(|a| a.store.saved.iter().map(|n| n.name.clone()).collect::<Vec<_>>()).unwrap();
+    assert!(app::rename_saved(0, "二").unwrap_err().contains("「二」"));
+    assert_eq!(with_app(|_| app::rename_saved(0, "借りている間")).unwrap().unwrap_err(), "今は変えられません");
+    app::rename_saved(0, "壱").unwrap();
+    // 番号がずれていても名前で探し直す
+    assert_eq!(app::find_saved("壱", 0), Some(0));
+    assert_eq!(app::find_saved("三", 0), Some(2));
+    assert_eq!(app::find_saved("無い", 0), None);
+    app::move_saved(0, false);
+    app::move_saved(2, true);
+    assert_eq!(names(), ["二", "三", "壱"]);
+    assert_eq!(store::load(&store_file()).store.saved.iter().map(|n| n.name.clone()).collect::<Vec<_>>(), ["二", "三", "壱"]);
+
+    // 分離している窓をまとめて取り込む（灰色のタブを埋めずに、全部を足す）
+    let mut hz = hz;
+    let g = hz.add_panel("G", false, 7);
+    let f = hz.panel("F");
+    let pane = hz.root().pane_of("D").unwrap();
+    app::add_all(&[f, g], hz.frame, Some(pane));
+    pump();
+    assert!(hz.is_embedded(f) && hz.is_embedded(g));
+    assert!(hz.root().pane_of("F") == Some(pane) && hz.root().pane_of("G") == Some(pane));
+    assert_ok("まとめて取り込む");
+
+    // 名前の入力の窓: 空の間は OK を押せず、Enter でも閉じない
+    let dlg = menu::create_input_dialog(hz.main, "テスト", "").unwrap();
+    unsafe {
+        let ok = GetDlgItem(Some(dlg), menu::ID_OK).unwrap();
+        let edit = GetDlgItem(Some(dlg), menu::ID_EDIT).unwrap();
+        assert!(!IsWindowEnabled(ok).as_bool(), "空なのに OK が押せる");
+        send(dlg, WM_COMMAND, menu::ID_OK as usize, LPARAM(0));
+        assert!(!menu::input_finished(), "空のまま閉じた");
+        let _ = SetWindowTextW(edit, w!("   "));
+        assert!(!IsWindowEnabled(ok).as_bool());
+        let _ = SetWindowTextW(edit, w!("名前"));
+        assert!(IsWindowEnabled(ok).as_bool(), "打っても OK が押せない");
+        send(dlg, WM_COMMAND, menu::ID_OK as usize, LPARAM(0));
+        assert!(menu::input_finished());
+    }
+    menu::destroy_input_dialog(dlg);
+
+    // 使い方の窓: 2 回開いても 1 枚。Esc と × で閉じる。枠の操作は止めない
+    help::show(hz.main);
+    let w1 = help::current().expect("使い方の窓が開かない");
+    help::show(hz.main);
+    assert_eq!(help::current(), Some(w1));
+    unsafe {
+        assert!(IsWindowEnabled(hz.main).as_bool(), "モーダルになっている");
+    }
+    send(w1, WM_KEYDOWN, 0x1B, LPARAM(0));
+    assert!(help::current().is_none(), "Esc で閉じない");
+    help::show(hz.main);
+    send(help::current().unwrap(), WM_CLOSE, 0, LPARAM(0));
+    assert!(help::current().is_none());
+}
+
+/// 起動の後に利用者が枠を操作したら、タブを自動で切り替えない
+fn s_user_touched() {
+    let mut root = Node::default();
+    for t in ["ghost", "A"] {
+        root.insert(Target::Root, t, Dock::Center);
+    }
+    root.insert(Target::Root, "B", Dock::Right);
+    let pane = root.pane_of("ghost").unwrap();
+    root.set_active(pane, 0);
+    for how in 0..3 {
+        let mut r = root.clone();
+        r.renumber();
+        let mut store = Store::default();
+        store.saved.push(store::Named { name: "同じ".into(), layout: store::LayoutSet { main: r.clone(), windows: Vec::new() } });
+        let hz = Harness::new(r, Some(store), &[("A", false), ("B", false)]);
+        assert!(!with_app(|a| a.user_touched).unwrap());
+        match how {
+            0 => hz.click(hz.tab_rect("B").center()),
+            1 => app::switch_to(0),
+            _ => {
+                let sp = with_app(|a| a.frames[0].layout.splitters[0]).unwrap();
+                let (cx, cy) = sp.rect.center();
+                hz.drag((cx, cy), (cx + 40, cy));
+            }
+        }
+        pump();
+        app::prefer_live_tabs();
+        pump();
+        assert_eq!(hz.active_of("ghost").as_deref(), Some("ghost"), "操作 {how} の後に自動で切り替えた");
+    }
+}
+
+/// 全画面に出している (全画面の窓, はめ込みの窓)
+fn full() -> Option<(isize, isize)> {
+    with_app(|a| a.fullscreen.as_ref().map(|f| (f.hwnd, f.panel))).flatten()
+}
+
+fn marked() -> Vec<String> {
+    with_app(|a| {
+        a.frames
+            .iter()
+            .flat_map(|f| f.root.panes().into_iter().filter(|p| p.play_fullscreen).map(|p| p.tabs.join(",")).collect::<Vec<_>>())
+            .collect()
+    })
+    .unwrap()
+}
+
+fn topmost(win: isize) -> bool {
+    unsafe { GetWindowLongPtrW(h(win), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+}
+
+fn play(state: EditState) {
+    fullscreen::on_state(state);
+    pump();
+}
+
+/// 再生の間の全画面（v0.6.0）。全画面の窓は画面の外の矩形（`fullscreen::TEST_MONITOR`）に出る
+fn s_play_fullscreen() {
+    let hz = Harness::new(base_layout(), None, &BASE);
+    app::scan(false);
+    pump();
+    let (a, b, c) = (hz.panel("A"), hz.panel("B"), hz.panel("C"));
+
+    // 印が無ければ、再生しても何もしない
+    play(EditState::Preview);
+    assert!(full().is_none());
+    play(EditState::Edit);
+
+    // 印は配置の中で 1 区画だけ。もう一度で外れる
+    let pane_b = hz.root().pane_of("B").unwrap();
+    let pane_d = hz.root().pane_of("D").unwrap();
+    app::toggle_play_fullscreen(raw(hz.frame), pane_d);
+    assert_eq!(marked(), ["D,E"]);
+    app::toggle_play_fullscreen(raw(hz.frame), pane_b);
+    assert_eq!(marked(), ["B,C"]);
+    app::toggle_play_fullscreen(raw(hz.frame), pane_b);
+    assert!(marked().is_empty());
+    let plain = std::fs::read_to_string(store_file()).unwrap();
+    assert!(!plain.contains("\"play_fullscreen\": true"), "外した印が残っている");
+    app::toggle_play_fullscreen(raw(hz.frame), pane_b);
+    let loaded = store::load(&store_file()).store.current.main;
+    let saved_marks: Vec<String> = loaded.panes().iter().filter(|p| p.play_fullscreen).map(|p| p.tabs.join(",")).collect();
+    assert_eq!(saved_marks, ["B,C"], "印が保存されていない");
+
+    // 入る
+    let body = hz.pane_body("B");
+    let keys = with_app(|a| a.all_keys()).unwrap();
+    app::remember_previous_for_test();
+    let previous = serde_json::to_string(&with_app(|a| a.store.previous.clone()).unwrap()).unwrap();
+    play(EditState::Preview);
+    let (win, panel) = full().expect("全画面にならない");
+    assert_eq!(panel, raw(b));
+    let m = fullscreen::TEST_MONITOR;
+    unsafe {
+        assert_eq!(GetParent(b).ok(), Some(h(win)));
+        assert_eq!(GetWindow(h(win), GW_OWNER).ok(), Some(hz.main), "所有者がメイン窓でない");
+        assert!(topmost(win), "本体が前面なのに最前面でない");
+        let mut r = RECT::default();
+        let _ = GetWindowRect(b, &mut r);
+        assert_eq!((r.left, r.top, r.right, r.bottom), (m.left, m.top, m.right, m.bottom), "モニターいっぱいでない");
+        assert!(IsWindowVisible(b).as_bool());
+        assert_eq!(GetFocus(), b, "焦点がはめ込んだ窓に無い");
+    }
+    assert_ok("全画面の間");
+    assert_eq!(fullscreen::TEST_MONITOR_OF.with(|c| c.get()), raw(hz.frame), "モニターを印の区画の枠から取っていない");
+
+    // 別のアプリへ移ると最前面を外し、本体へ戻ると最前面に戻す
+    fullscreen::TEST_OURS.with(|c| c.set(false));
+    send(h(win), WM_ACTIVATEAPP, 0, LPARAM(0));
+    pump();
+    assert!(!topmost(win), "別のアプリへ移っても最前面のまま");
+    assert!(full().is_some());
+    fullscreen::TEST_OURS.with(|c| c.set(true));
+    send(h(win), WM_ACTIVATEAPP, 1, LPARAM(0));
+    pump();
+    assert!(topmost(win), "戻っても最前面にならない");
+
+    // 全画面の窓は配置にも「直前の配置」にも入らない
+    app::save();
+    let (set, frames) = with_app(|a| (a.current_set(), a.frames.len())).unwrap();
+    assert!(set.windows.is_empty() && frames == 1);
+    assert_eq!(set.main.titles(), keys);
+    assert_eq!(serde_json::to_string(&with_app(|a| a.store.previous.clone()).unwrap()).unwrap(), previous);
+
+    // 並べ直し・本体が出しに来る・本体が動かしに来る: 全画面の区画は動かない
+    let before = moved(b);
+    app::relayout_all();
+    app::bring_to_front(raw(c), 1);
+    pump();
+    assert_eq!(hz.active_of("B").as_deref(), Some("B"), "全画面の区画のタブが切り替わった");
+    assert_eq!(moved(b), before, "並べ直しで全画面の窓が動いた");
+    unsafe {
+        let _ = SetWindowPos(b, None, 5, 5, 100, 100, SWP_NOZORDER | SWP_NOACTIVATE);
+        let mut r = RECT::default();
+        let _ = GetWindowRect(b, &mut r);
+        assert_eq!((r.right - r.left, r.bottom - r.top), (m.right - m.left, m.bottom - m.top), "本体の移動を押し返せない");
+    }
+    // 同じ合図がもう一度来ても作り直さない
+    play(EditState::Preview);
+    assert_eq!(full(), Some((win, panel)));
+
+    // 停止で戻る
+    let back = |ctx: &str| {
+        assert!(full().is_none(), "{ctx}: 戻っていない");
+        unsafe {
+            assert_eq!(GetParent(b).ok(), Some(hz.frame), "{ctx}: 親が枠でない");
+        }
+        assert_eq!(hz.rect_in_frame(b), (body.l, body.t, body.w(), body.h()), "{ctx}: 区画の位置でない");
+        assert!(hz.visible(b), "{ctx}: 隠れたまま");
+        assert_ok(ctx);
+    };
+    play(EditState::Edit);
+    back("停止");
+    unsafe {
+        assert!(!IsWindow(Some(h(win))).as_bool(), "全画面の窓が残っている");
+        assert_eq!(GetFocus(), b, "戻した後の焦点");
+    }
+
+    // Esc（はめ込んだ窓に届くキー）。再生が続く間は入り直さず、次の再生でまた入る
+    play(EditState::Preview);
+    assert!(full().is_some());
+    send(b, WM_KEYDOWN, 0x1B, LPARAM(0));
+    pump();
+    back("Esc");
+    play(EditState::Preview);
+    assert!(full().is_none(), "同じ再生の間に入り直した");
+    play(EditState::Edit);
+    play(EditState::Preview);
+    assert!(full().is_some(), "次の再生で入らない");
+    // Esc（焦点が子の窓にある場合のための、キーの状態の見回り）
+    frame::set_test_esc(true);
+    pump_for(150);
+    frame::set_test_esc(false);
+    back("Esc の見回り");
+
+    // 全画面の窓を閉じる操作（Alt+F4）も Esc と同じ動き
+    play(EditState::Edit);
+    play(EditState::Preview);
+    let (closing, _) = full().expect("全画面にならない");
+    send(h(closing), WM_CLOSE, 0, LPARAM(0));
+    pump();
+    back("閉じる操作");
+    play(EditState::Preview);
+    assert!(full().is_none(), "閉じた後、同じ再生の間に入り直した");
+
+    // 本体がモーダルの窓を出したら戻る（焦点は奪わない）
+    play(EditState::Edit);
+    play(EditState::Preview);
+    assert!(full().is_some());
+    unsafe {
+        let _ = EnableWindow(hz.main, false);
+    }
+    pump_for(150);
+    let returned = full().is_none();
+    unsafe {
+        let _ = EnableWindow(hz.main, true);
+    }
+    assert!(returned, "モーダルで戻らない");
+    back("モーダル");
+
+    // 出力では入らない。全画面の間に出力になったら戻る
+    play(EditState::Edit);
+    play(EditState::Save);
+    assert!(full().is_none(), "出力で全画面になった");
+    play(EditState::Edit);
+    play(EditState::Preview);
+    play(EditState::Save);
+    back("出力");
+    play(EditState::Edit);
+
+    // 裏の区画を広げて隠れていても入り、戻ると隠れる
+    let pane_a = hz.root().pane_of("A").unwrap();
+    frame::toggle_maximize(hz.frame, pane_a);
+    pump();
+    play(EditState::Preview);
+    assert!(full().is_some() && hz.visible(b));
+    play(EditState::Edit);
+    assert!(!hz.visible(b), "隠れた区画の窓が出たまま");
+    assert_ok("広げた区画の裏");
+    frame::toggle_maximize(hz.frame, pane_a);
+    pump();
+
+    // 前のタブに窓が無ければ何もしない
+    with_app(|a| a.frames[0].root.insert(Target::Pane(pane_b), "窓の無いタブ", Dock::Center));
+    app::relayout(hz.frame);
+    play(EditState::Preview);
+    assert!(full().is_none(), "窓の無いタブで全画面になった");
+    play(EditState::Edit);
+    app::remove_key("窓の無いタブ", None);
+    app::select_tab(raw(hz.frame), pane_b, 0);
+    pump();
+
+    // 本体の終了の前に戻し、本体の分離の窓にして保存する。取り消されたら、はめ込み直す
+    play(EditState::Preview);
+    let (win, _) = full().unwrap();
+    send(hz.main, WM_CLOSE, 0, LPARAM(0));
+    assert!(full().is_none());
+    unsafe {
+        assert!(!IsWindow(Some(h(win))).as_bool());
+        assert!(GetWindowLongPtrW(b, GWL_STYLE) as u32 & WS_CHILD.0 == 0, "終了の前に最上位へ戻っていない");
+        assert_eq!(GetWindow(b, GW_OWNER).ok(), Some(hz.main));
+    }
+    play(EditState::Edit);
+    play(EditState::Preview);
+    assert!(full().is_none(), "閉じる途中で全画面になった");
+    play(EditState::Edit);
+    let after = store::load(&store_file()).store.current;
+    assert!(after.windows.is_empty() && after.main.titles() == keys);
+    assert!(after.main.panes().iter().any(|p| p.play_fullscreen));
+    pump_for(1400);
+    assert!(hz.is_embedded(b));
+    assert_ok("閉じるのを取り消した");
+
+    // 配置の切り替え
+    app::save_as("全画面").unwrap();
+    play(EditState::Preview);
+    assert!(full().is_some());
+    app::switch_to(0);
+    pump();
+    assert!(full().is_none() && hz.is_embedded(b));
+    assert_eq!(marked(), ["B,C"], "保存した配置の印が無い");
+    unsafe {
+        assert_eq!(GetParent(b).ok(), Some(hz.frame));
+    }
+    assert_ok("配置の切り替え");
+    play(EditState::Edit);
+
+    // 枠が隠れる
+    play(EditState::Preview);
+    assert!(full().is_some());
+    unsafe {
+        let _ = ShowWindow(hz.frame, SW_HIDE);
+    }
+    pump();
+    assert!(full().is_none() && !hz.is_embedded(b));
+    unsafe {
+        assert!(IsWindow(Some(b)).as_bool());
+        assert!(GetWindowLongPtrW(b, GWL_STYLE) as u32 & WS_CHILD.0 == 0);
+        let _ = ShowWindow(hz.frame, SW_SHOWNA);
+    }
+    pump();
+    assert!(hz.is_embedded(b));
+    play(EditState::Edit);
+
+    // タブを外す
+    play(EditState::Preview);
+    app::remove_key("B", None);
+    pump();
+    assert!(full().is_none());
+    unsafe {
+        assert!(IsWindow(Some(b)).as_bool() && GetWindowLongPtrW(b, GWL_STYLE) as u32 & WS_CHILD.0 == 0);
+    }
+    assert_ok("全画面の間にタブを外す");
+    play(EditState::Edit);
+
+    // 別窓の区画に印があれば、モニターは別窓の位置から取る
+    let float = app::open_float(None, Node::default()).unwrap();
+    app::move_tab("A", hz.root().pane_of("A").unwrap(), drag::Drop { frame: raw(float), target: Target::Root, dock: Dock::Center });
+    pump();
+    let pane = with_app(|x| x.frame(raw(float)).and_then(|f| f.root.pane_of("A"))).flatten().unwrap();
+    app::toggle_play_fullscreen(raw(float), pane);
+    assert_eq!(marked(), ["A"]);
+    play(EditState::Preview);
+    assert_eq!(full().map(|f| f.1), Some(raw(a)));
+    assert_eq!(fullscreen::TEST_MONITOR_OF.with(|c| c.get()), raw(float), "モニターを別窓から取っていない");
+    unsafe {
+        assert_eq!(GetWindow(h(full().unwrap().0), GW_OWNER).ok(), Some(hz.main));
+    }
+    app::close_float(raw(float));
+    pump();
+    assert!(full().is_none());
+    unsafe {
+        assert!(IsWindow(Some(a)).as_bool() && GetWindowLongPtrW(a, GWL_STYLE) as u32 & WS_CHILD.0 == 0);
+    }
+    play(EditState::Edit);
+    app::add_window(a, hz.frame, Target::Root, Dock::Left);
+    pump();
+
+    // 全部を戻す（プラグインの終了と同じ道）
+    app::toggle_play_fullscreen(raw(hz.frame), hz.root().pane_of("A").unwrap());
+    play(EditState::Preview);
+    assert_eq!(full().map(|f| f.1), Some(raw(a)));
+    app::release_all(false);
+    pump();
+    assert!(full().is_none());
+    unsafe {
+        assert!(IsWindow(Some(a)).as_bool() && GetWindowLongPtrW(a, GWL_STYLE) as u32 & WS_CHILD.0 == 0);
+    }
+    play(EditState::Edit);
+    app::scan(false);
+    pump();
+
+    // 全画面の窓が壊されても、中の窓は残る
+    play(EditState::Preview);
+    let (win, _) = full().unwrap();
+    unsafe {
+        let _ = DestroyWindow(h(win));
+    }
+    pump();
+    assert!(full().is_none());
+    unsafe {
+        assert!(IsWindow(Some(a)).as_bool(), "中の窓が一緒に壊れた");
+        assert_eq!(GetParent(a).ok(), Some(hz.frame));
+    }
+    assert_ok("全画面の窓が壊された");
+    play(EditState::Edit);
+
+    // パネルが壊れる
+    play(EditState::Preview);
+    let (win, _) = full().unwrap();
+    unsafe {
+        let _ = DestroyWindow(a);
+    }
+    pump();
+    assert!(full().is_none());
+    unsafe {
+        assert!(!IsWindow(Some(h(win))).as_bool(), "全画面の窓が残っている");
+    }
+    assert_ok("パネルが壊れた");
+    play(EditState::Edit);
+}
+
 #[test]
 fn win_harness_all() {
     s_embed_and_tabs();
@@ -807,5 +1721,14 @@ fn win_harness_all() {
     s_close_cancel_and_restart();
     s_renamed_plugin_window();
     s_float_and_switch();
+    s_previous_and_buttons();
+    s_layout_history();
+    s_history_dedupe_and_visible_gather();
+    s_splitter_halve_and_escape();
+    s_save_failure_and_overflow();
+    s_pane_ops_and_saved();
+    s_user_touched();
+    s_play_fullscreen();
     s_load();
+    let _ = std::fs::remove_dir_all(test_dir());
 }

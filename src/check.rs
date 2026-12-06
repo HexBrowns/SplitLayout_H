@@ -142,11 +142,18 @@ pub fn violations() -> Vec<String> {
         hwnd: isize,
         root: Node,
         maximized: Option<u64>,
+        banner: i32,
     }
     let Some((frames, embedded, suspended)) = with_app(|app| {
-        let frames: Vec<F> =
-            app.frames.iter().map(|f| F { hwnd: f.hwnd, root: f.root.clone(), maximized: f.maximized }).collect();
-        let embedded: Vec<(isize, String, isize)> = app.embedded.values().map(|e| (e.hwnd, e.key.clone(), e.frame)).collect();
+        let frames: Vec<F> = app
+            .frames
+            .iter()
+            .map(|f| F { hwnd: f.hwnd, root: f.root.clone(), maximized: f.maximized, banner: f.banner })
+            .collect();
+        // 全画面に出している窓は一時のものなので、点検しない
+        let full = app.fullscreen.as_ref().map(|s| s.panel);
+        let embedded: Vec<(isize, String, isize)> =
+            app.embedded.values().filter(|e| Some(e.hwnd) != full).map(|e| (e.hwnd, e.key.clone(), e.frame)).collect();
         (frames, embedded, app.suspended)
     }) else {
         return Vec::new();
@@ -167,9 +174,9 @@ pub fn violations() -> Vec<String> {
             out.push(format!("木が崩れた: {e}"));
         }
         let m = frame::metrics(fh);
-        let client = frame::client_rect(fh);
-        let layout = model::layout(&f.root, client, m.header, m.gap, f.maximized);
-        if let Err(e) = layout.check(client) {
+        let area = frame::pane_area(frame::client_rect(fh), f.banner);
+        let layout = model::layout(&f.root, area, m.header, m.gap, f.maximized);
+        if let Err(e) = layout.check(area) {
             out.push(format!("割り付けが崩れた: {e}"));
         }
         let frame_visible = unsafe { IsWindowVisible(fh).as_bool() };

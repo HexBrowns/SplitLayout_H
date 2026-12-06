@@ -9,10 +9,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, MonitorFromRect, MONITOR_DEFAULTTONULL};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::drag::{self, Drop, Source};
@@ -28,6 +30,23 @@ pub const WM_APP_FLOAT_DROP: u32 = WM_APP + 4;
 pub const WM_APP_SWITCH: u32 = WM_APP + 5;
 pub const WM_APP_OPEN_FLOAT: u32 = WM_APP + 6;
 pub const WM_APP_FRONT: u32 = WM_APP + 7;
+/// 自作のプラグインの窓を 1 つの別窓にまとめる（編集メニューから。`gather`）
+pub const WM_APP_GATHER: u32 = WM_APP + 20;
+/// 名前でタブを前に出す（ほかのプラグインから。lparam は `Box<String>`。`gather`）
+pub const WM_APP_FRONT_KEY: u32 = WM_APP + 21;
+/// 保存の失敗の帯が出る・消えるので、主の枠を並べ直す
+pub const WM_APP_RELAYOUT: u32 = WM_APP + 9;
+/// 直前の配置に戻す（編集メニューから）
+pub const WM_APP_RESTORE: u32 = WM_APP + 10;
+/// 区画の操作（編集メニューから。wparam は `PaneOp` の番号）
+pub const WM_APP_PANE_OP: u32 = WM_APP + 11;
+/// 本体の編集状態が変わった（イベント用のスレッドから主の枠へ）
+pub const WM_APP_EDIT_STATE: u32 = WM_APP + 12;
+/// 全画面の間の Esc（wparam は全画面の窓）
+pub const WM_APP_FS_ESC: u32 = WM_APP + 13;
+/// タブと区切りのドラッグ中に Esc を見るタイマー
+pub const TIMER_DRAG: usize = 4;
+pub const DRAG_POLL_MS: u32 = 30;
 pub const TIMER_RESUME: usize = 1;
 /// 起動から少し経っても、はめ込めずに隠したままの窓があれば出す
 pub const TIMER_UNCLOAK: usize = 2;
@@ -42,6 +61,31 @@ const OFFSCREEN: i32 = -32000;
 /// 主の枠（編集メニューのコールバックなど、別の所からメッセージを送る先）
 pub static MAIN_FRAME: AtomicIsize = AtomicIsize::new(0);
 
+/// 読めなかった配置ファイルを退避できなかった起動の、保存しない理由
+const NOT_WRITABLE: &str = "読めなかったファイルを守るため、この起動の間は保存を止めています";
+
+/// 編集メニューの区画の操作（番号は `WM_APP_PANE_OP` の wparam）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneOp {
+    NextTab = 0,
+    PrevTab = 1,
+    Maximize = 2,
+    MoveToNextPane = 3,
+}
+
+impl PaneOp {
+    pub const ALL: [PaneOp; 4] = [PaneOp::NextTab, PaneOp::PrevTab, PaneOp::Maximize, PaneOp::MoveToNextPane];
+
+    pub fn menu_name(self) -> &'static str {
+        match self {
+            PaneOp::NextTab => "次のタブ",
+            PaneOp::PrevTab => "前のタブ",
+            PaneOp::Maximize => "この区画を広げる／戻す",
+            PaneOp::MoveToNextPane => "タブを次の区画へ移す",
+        }
+    }
+}
+
 pub struct Frame {
     pub hwnd: isize,
     pub kind: FrameKind,
@@ -49,6 +93,47 @@ pub struct Frame {
     pub maximized: Option<u64>,
     pub layout: Layout,
     pub tabs: Vec<frame::TabBox>,
+    /// 見出しのボタン（タブの ×・タブの一覧・広げる／戻す・メニュー）
+    pub buttons: Vec<frame::ButtonBox>,
+    /// 下端の帯の高さ（保存の失敗を知らせる間の主の枠。ほかは 0）
+    pub banner: i32,
+    /// 区画ごとのタブ列の送り量（画素）と、そのとき選んでいたタブの番号（収まらないときの横スクロール）
+    pub tab_scroll: HashMap<u64, (i32, usize)>,
+}
+
+impl Frame {
+    pub fn new(hwnd: isize, kind: FrameKind, root: Node) -> Self {
+        Self {
+            hwnd,
+            kind,
+            root,
+            maximized: None,
+            layout: Layout::default(),
+            tabs: Vec::new(),
+            buttons: Vec::new(),
+            banner: 0,
+            tab_scroll: Default::default(),
+        }
+    }
+}
+
+/// タブ列を見出しの上のホイールで送る（delta は WM_MOUSEWHEEL の値。上へ回すと左のタブが見える）
+pub fn scroll_tabs(frame_hwnd: HWND, x: i32, y: i32, delta: i32) -> bool {
+    let hit = with_app(|app| {
+        let f = app.frame_mut(raw(frame_hwnd))?;
+        let pane = f.layout.panes.iter().find(|p| p.visible && p.header.contains(x, y))?.id;
+        let step = frame::metrics(frame_hwnd).header * 2;
+        let e = f.tab_scroll.entry(pane).or_insert((0, 0));
+        // 範囲は relayout がタブの幅の合計から決め直す
+        e.0 = (e.0 - delta / 120 * step).max(0);
+        Some(())
+    })
+    .flatten()
+    .is_some();
+    if hit {
+        relayout(frame_hwnd);
+    }
+    hit
 }
 
 /// マウスの状態（枠をまたぐ操作もあるので、枠ではなく全体に持つ）
@@ -58,6 +143,8 @@ pub enum Mouse {
     Splitter { frame: isize, id: u64, span: i32, original: Node },
     /// タブを押した（まだ動かしていない）
     TabPress { pane: u64, key: String, start: POINT },
+    /// 見出しのボタンを押した（同じボタンの上で離すと働く）
+    ButtonPress { frame: isize, button: frame::ButtonBox },
     /// タブか分離の窓をドラッグ中
     Dragging(drag::Session),
 }
@@ -73,6 +160,20 @@ pub struct App {
     pub mouse: Mouse,
     /// 本体が閉じかけている間は、はめ込まない
     pub suspended: bool,
+    /// `layouts.json` の場所
+    pub store_path: PathBuf,
+    /// 最後の保存の失敗の理由（成功で消える。ある間は主の枠の下端に帯を出す）
+    pub save_error: Option<String>,
+    /// 最後に押した区画（枠, 区画）。キーの焦点がはめ込んだ窓に無いときの、区画の操作の対象
+    pub last_pane: Option<(isize, u64)>,
+    /// 起動の後に利用者が枠を操作した（その後はタブを自動で切り替えない）
+    pub user_touched: bool,
+    /// マウスを載せている区切り（枠, 分割）
+    pub hover_splitter: Option<(isize, u64)>,
+    /// 再生の間の全画面（`fullscreen`）
+    pub fullscreen: Option<crate::fullscreen::Fullscreen>,
+    /// 最後に見た編集状態が再生中
+    pub playing: bool,
 }
 
 thread_local! {
@@ -94,7 +195,7 @@ pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 /// 借りられなければ黙って None（本体の処理の途中から同期で呼ばれる所で使う）
-fn try_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+pub(crate) fn try_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
 
@@ -107,6 +208,41 @@ pub fn take() -> Option<App> {
 }
 
 impl App {
+    pub fn new(main_window: isize, store: Store, writable: bool, store_path: PathBuf, frames: Vec<Frame>) -> Self {
+        Self {
+            main_window,
+            store,
+            writable,
+            frames,
+            embedded: Default::default(),
+            seen: Default::default(),
+            mouse: Mouse::None,
+            suspended: false,
+            store_path,
+            save_error: (!writable).then(|| NOT_WRITABLE.to_string()),
+            last_pane: None,
+            user_touched: false,
+            hover_splitter: None,
+            fullscreen: None,
+            playing: false,
+        }
+    }
+
+    /// 保存の失敗を知らせる帯の文
+    pub fn save_error_text(&self) -> Option<String> {
+        self.save_error
+            .as_ref()
+            .map(|e| format!("配置を保存できません（{e}）。{} の場所と権限を確かめてください", self.store_path.display()))
+    }
+
+    /// 今の配置を配置の履歴の先頭に覚える（切り替え・別窓の ×・タブを外す操作の直前。`operation` は操作の名前）。本体が閉じる途中は覚えない
+    pub fn remember_previous(&mut self, operation: &str) {
+        if !self.suspended {
+            let current = self.current_set();
+            self.store.push_history(operation, current);
+        }
+    }
+
     pub fn frame(&self, hwnd: isize) -> Option<&Frame> {
         self.frames.iter().find(|f| f.hwnd == hwnd)
     }
@@ -157,13 +293,26 @@ impl App {
         set
     }
 
+    /// 保存する。失敗の理由は `save_error` に残る（成功で消える）
     pub fn save(&mut self) {
         self.store.current = self.current_set();
-        if !self.writable {
-            return;
-        }
-        if let Err(e) = store::save(&store::path(), &self.store) {
-            tracing::warn!("配置を保存できなかった: {e}");
+        let error = if !self.writable {
+            Some(NOT_WRITABLE.to_string())
+        } else {
+            store::save(&self.store_path, &self.store).err().map(|e| e.to_string())
+        };
+        if error != self.save_error {
+            if let Some(e) = &error {
+                tracing::warn!("配置を保存できなかった: {e}");
+            }
+            self.save_error = error;
+            // 帯の出し入れは後で（借りている間なので、投げるだけ）
+            let f = MAIN_FRAME.load(Ordering::Acquire);
+            if f != 0 {
+                unsafe {
+                    let _ = PostMessageW(Some(h(f)), WM_APP_RELAYOUT, WPARAM(0), LPARAM(0));
+                }
+            }
         }
     }
 }
@@ -250,6 +399,10 @@ fn drop_duplicate_tabs(new: &[isize]) -> bool {
 /// はめ込んだ窓が裏に回って見えなくなるのを防ぐ（2026-10-13 に本番で起きた）。起動の後に限るのは、
 /// 使っている間に灰色のタブを選ぶ（灰色のタブとして窓を入れる。`ident::placeholder_to_fill`）のを妨げないため
 pub fn prefer_live_tabs() {
+    // 起動の後に利用者が枠を操作していたら、選んだとおりに任せる
+    if with_app(|a| a.user_touched).unwrap_or(false) {
+        return;
+    }
     // 本体の窓がまだ出ていなければ（起動の途中）、はめ込みも済んでいないので待つ
     if !main_window().is_some_and(|m| unsafe { IsWindowVisible(m).as_bool() }) {
         unsafe {
@@ -340,8 +493,13 @@ pub fn bring_to_front(panel: isize, how: isize) {
     let done = with_app(|app| {
         let e = app.embedded.get(&panel)?;
         let (key, frame) = (e.key.clone(), e.frame);
+        let full = app.fullscreen.as_ref().map(|s| (s.frame, s.key.clone()));
         let f = app.frame_mut(frame)?;
         let pane = f.root.pane_of(&key)?;
+        // 全画面に出している区画は動かさない（本体は再生のときにパネルを前面に出そうとする）
+        if full.is_some_and(|(fr, k)| fr == frame && f.root.pane_of(&k) == Some(pane)) {
+            return None;
+        }
         if f.root.pane(pane)?.active_title() == Some(key.as_str()) && f.maximized.is_none_or(|m| m == pane) {
             return None;
         }
@@ -496,10 +654,14 @@ fn contains_frame(app: &App, w: HWND) -> bool {
 /// 枠の中を並べ直す（区画の矩形・タブ・はめ込んだ窓の位置）
 pub fn relayout(frame_hwnd: HWND) {
     let started = std::time::Instant::now();
+    let mut tips: Vec<(model::Rect, String)> = Vec::new();
     let moves: Vec<(isize, RECT, bool)> = with_app(|app| {
         let key = raw(frame_hwnd);
+        let banner_text = app.save_error_text();
+        // 全画面に出している窓は、枠に戻すまで動かさない
+        let full = app.fullscreen.as_ref().map(|s| s.panel);
         let embedded: Vec<(isize, String)> =
-            app.embedded.values().filter(|e| e.frame == key).map(|e| (e.hwnd, e.key.clone())).collect();
+            app.embedded.values().filter(|e| e.frame == key && Some(e.hwnd) != full).map(|e| (e.hwnd, e.key.clone())).collect();
         // タブの名前（シーンのプレビューは今のシーン名を出す）
         let all_embedded: HashMap<String, isize> = app.embedded.values().map(|e| (e.key.clone(), e.hwnd)).collect();
         let Some(f) = app.frame_mut(key) else { return Vec::new() };
@@ -507,8 +669,18 @@ pub fn relayout(frame_hwnd: HWND) {
             f.root.titles().into_iter().map(|k| (k.clone(), host::label(&k, all_embedded.get(&k).copied()))).collect();
         let metrics = frame::metrics(frame_hwnd);
         let client = frame::client_rect(frame_hwnd);
-        f.layout = model::layout(&f.root, client, metrics.header, metrics.gap, f.maximized);
-        f.tabs = frame::compute_tabs(frame_hwnd, &f.root, &f.layout, &metrics, &labels);
+        f.banner = if f.kind == FrameKind::Main && banner_text.is_some() { metrics.banner.min(client.h().max(0)) } else { 0 };
+        let area = frame::pane_area(client, f.banner);
+        f.layout = model::layout(&f.root, area, metrics.header, metrics.gap, f.maximized);
+        let (tabs, buttons) = frame::compute_tabs(frame_hwnd, &f.root, &f.layout, &metrics, &labels, &mut f.tab_scroll);
+        f.tabs = tabs;
+        f.buttons = buttons;
+        tips = f.tabs.iter().filter(|t| t.truncated).map(|t| (t.rect, t.label.clone())).collect();
+        if f.banner > 0 {
+            if let Some(text) = banner_text {
+                tips.push((model::Rect::new(client.l, area.b, client.r, client.b), text));
+            }
+        }
         let mut moves = Vec::new();
         for (hwnd, k) in embedded {
             let shown = f
@@ -584,8 +756,11 @@ pub fn relayout(frame_hwnd: HWND) {
     unsafe {
         let _ = InvalidateRect(Some(frame_hwnd), None, false);
     }
+    crate::tooltip::sync(frame_hwnd, tips, frame::metrics(frame_hwnd).tip_width);
     crate::check::record_relayout(started.elapsed(), bd);
     crate::check::post_check();
+    // ほかのプラグインに見せるタブの名前の写し
+    crate::gather::publish_tabs();
 }
 
 pub fn relayout_all() {
@@ -601,6 +776,9 @@ pub fn save() {
 
 /// 本体の窓が壊された（エリアへ戻された・閉じられた）。タブは灰色で残す
 pub fn panel_gone(panel: isize) {
+    if crate::fullscreen::panel() == Some(panel) {
+        crate::fullscreen::leave("パネルが壊れた");
+    }
     let frame = with_app(|app| app.embedded.remove(&panel).map(|e| e.frame)).flatten();
     if let Some(f) = frame {
         relayout(h(f));
@@ -616,7 +794,14 @@ pub fn refresh_for_panel(panel: isize) {
 
 /// 鍵を配置から外し、はめ込んでいれば本体の分離の窓に戻す
 pub fn remove_key(key: &str, at: Option<POINT>) {
+    leave_fullscreen_of(key, "タブを外した");
+    // 履歴の名前に入れるタブの表示名は窓の題なので、状態を借りずに読む
+    let window = with_app(|app| app.embedded_by_key(key).map(|e| e.hwnd)).flatten();
+    let operation = store::op_remove_tab(&host::label(key, window));
     let (e, frames) = with_app(|app| {
+        if app.frame_of_key(key).is_some() {
+            app.remember_previous(&operation);
+        }
         app.remove_key_everywhere(key);
         let k = app.embedded.iter().find(|(_, e)| e.key == key).map(|(k, _)| *k);
         let e = k.and_then(|k| app.embedded.remove(&k));
@@ -634,6 +819,25 @@ pub fn remove_key(key: &str, at: Option<POINT>) {
 
 /// 分離の窓（はめ込んでいないもの）を、枠の落とす先へ入れる
 pub fn add_window(window: HWND, frame: HWND, target: Target, dock: Dock) {
+    add_window_with(window, frame, target, dock, true);
+}
+
+/// 分離している窓のうち表示中のものをまとめて、区画（無ければ枠）のタブに取り込む。灰色のタブの埋め替えはせず、全部を足す。
+/// 非表示の窓は「パネルを追加」から 1 つずつ足す
+pub fn add_all(windows: &[HWND], frame: HWND, pane: Option<u64>) {
+    let target = pane.map(Target::Pane).unwrap_or(Target::Root);
+    // 取り込みを始める前に、表示中の窓を決める
+    let shown: Vec<HWND> =
+        windows.iter().copied().filter(|w| unsafe { IsWindow(Some(*w)).as_bool() && IsWindowVisible(*w).as_bool() }).collect();
+    for w in shown {
+        if unsafe { IsWindow(Some(w)).as_bool() } {
+            add_window_with(w, frame, target, Dock::Center, false);
+        }
+    }
+}
+
+/// `fill_gray` が真なら、区画の中央へ落とした本体の窓で、前の灰色のタブを埋める
+fn add_window_with(window: HWND, frame: HWND, target: Target, dock: Dock, fill_gray: bool) {
     let scenes = scene_names();
     let win = host::describe(window);
     // 灰色のタブ（窓の無いタブ）を埋めるかを決めるために、今ある分離の窓の題を集める
@@ -644,7 +848,7 @@ pub fn add_window(window: HWND, frame: HWND, target: Target, dock: Dock) {
         let key = resolve_keys(app, std::slice::from_ref(&win), &scenes).remove(0);
         // 区画の中央へ落とし、その区画の前のタブが灰色なら、そのタブとして入れる
         let fill = match (target, dock) {
-            (Target::Pane(p), Dock::Center) => {
+            (Target::Pane(p), Dock::Center) if fill_gray => {
                 let active = app.frame(raw(frame)).and_then(|f| f.root.pane(p)).and_then(|p| p.active_title().map(|s| s.to_string()));
                 let embedded_keys: std::collections::HashSet<String> = app.embedded.values().map(|e| e.key.clone()).collect();
                 crate::ident::placeholder_to_fill(&win, &key, active.as_deref(), &app.all_keys(), &live_titles, &embedded_keys)
@@ -681,6 +885,7 @@ pub fn add_window(window: HWND, frame: HWND, target: Target, dock: Dock) {
 
 /// タブを動かす（同じ枠の中でも、別の枠へでも）
 pub fn move_tab(key: &str, from_pane: u64, drop: Drop) {
+    leave_fullscreen_of(key, "タブを移した");
     let moved = with_app(|app| {
         // 1 枚だけの区画を自分の辺や中央へ落とすのは何もしない
         if let Target::Pane(p) = drop.target {
@@ -773,6 +978,7 @@ pub fn float_drop(window: isize) {
 
 /// メイン窓の WM_CLOSE: 今の配置を保存してから、全部を本体の分離の窓に戻す（クロークで隠したまま）
 pub fn before_host_close() {
+    crate::fullscreen::leave("本体の終了");
     let list: Vec<Embedded> = with_app(|app| {
         if app.suspended {
             return Vec::new();
@@ -819,6 +1025,7 @@ pub fn resume() {
 
 /// 全部を本体の分離の窓に戻す（枠が壊れるとき・プラグインが外れるとき・配置の切り替え）
 pub fn release_all(hide: bool) {
+    crate::fullscreen::leave("パネルを本体へ戻す");
     let list: Vec<Embedded> = with_app(|app| app.embedded.drain().map(|(_, e)| e).collect()).unwrap_or_default();
     for e in &list {
         host::release(e, None, hide);
@@ -827,6 +1034,9 @@ pub fn release_all(hide: bool) {
 
 /// 枠に入っているものだけを戻す（別窓を閉じるとき・枠が隠れたとき）
 pub fn release_frame(frame: isize) {
+    if with_app(|a| a.fullscreen.as_ref().is_some_and(|s| s.frame == frame)).unwrap_or(false) {
+        crate::fullscreen::leave("枠が隠れた・閉じた");
+    }
     let list: Vec<Embedded> = with_app(|app| {
         let keys: Vec<isize> = app.embedded.iter().filter(|(_, e)| e.frame == frame).map(|(k, _)| *k).collect();
         keys.into_iter().filter_map(|k| app.embedded.remove(&k)).collect()
@@ -843,16 +1053,7 @@ pub fn open_float(rect: Option<[i32; 4]>, root: Node) -> Option<HWND> {
     let main = main_window()?;
     let r = rect.filter(|r| on_screen(r)).unwrap_or_else(|| default_float_rect(main));
     let hwnd = frame::create_float(main, r)?;
-    with_app(|app| {
-        app.frames.push(Frame {
-            hwnd: raw(hwnd),
-            kind: FrameKind::Float,
-            root,
-            maximized: None,
-            layout: Layout::default(),
-            tabs: Vec::new(),
-        })
-    });
+    with_app(|app| app.frames.push(Frame::new(raw(hwnd), FrameKind::Float, root)));
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
@@ -875,6 +1076,7 @@ fn default_float_rect(main: HWND) -> [i32; 4] {
 
 /// 別窓の × : 中身を本体の分離の窓に戻し、配置から別窓を外す
 pub fn close_float(frame: isize) {
+    with_app(|app| app.remember_previous(store::OP_CLOSE_FLOAT));
     release_frame(frame);
     with_app(|app| {
         app.frames.retain(|f| f.hwnd != frame);
@@ -913,11 +1115,71 @@ pub fn switch_to(index: usize) {
         return;
     };
     set.renumber();
+    with_app(|app| {
+        app.user_touched = true;
+        app.remember_previous(store::OP_SWITCH);
+    });
     apply_set(set);
     tracing::info!("配置 {} に切り替えた", index + 1);
 }
 
+/// 配置を覚える操作を直に呼ぶ（テスト用）
+#[cfg(test)]
+pub fn remember_previous_for_test() {
+    with_app(|app| app.remember_previous(store::OP_SWITCH));
+}
+
+/// 直前の配置（履歴の 1 番目）に戻す。戻す前の配置が次の「直前の配置」になる（行き来できる）
+pub fn restore_previous() {
+    restore_history(0);
+}
+
+/// 配置の履歴の `index` 番目（0 が最新）に戻す。選んだ項目は履歴から抜き、戻す前の配置を先頭に入れる
+pub fn restore_history(index: usize) {
+    let picked = with_app(|app| {
+        if index >= app.store.history.len() {
+            return None;
+        }
+        app.user_touched = true;
+        // 本体が閉じる途中は履歴を変えない
+        let picked = if app.suspended {
+            app.store.history[index].clone()
+        } else {
+            let current = app.current_set();
+            app.store.swap_history(index, current)?
+        };
+        Some((picked, app.store.history.len()))
+    })
+    .flatten();
+    let Some((picked, count)) = picked else {
+        tracing::info!("直前の配置はまだ無い（配置の切り替え・別窓を閉じる・タブを外す操作の後に使える）");
+        return;
+    };
+    let mut set = picked.layout;
+    set.renumber();
+    apply_set(set);
+    if index == 0 {
+        tracing::info!("直前の配置に戻した（項目の名前: {}、履歴 {count} 件）", picked.name);
+    } else {
+        tracing::info!("配置の履歴の {} 番目に戻した（項目の名前: {}、履歴 {count} 件）", index + 1, picked.name);
+    }
+}
+
+/// 配置の履歴の項目を探し直す。`was` はメニューを出したときの番号（そこが同じ項目ならそれを使う）
+pub fn find_history(entry: &Named, was: usize) -> Option<usize> {
+    let same = |n: &Named| n.name == entry.name && n.layout.same_content(&entry.layout);
+    with_app(|app| {
+        let history = &app.store.history;
+        if history.get(was).is_some_and(same) {
+            return Some(was);
+        }
+        history.iter().position(same)
+    })
+    .flatten()
+}
+
 pub fn apply_set(set: LayoutSet) {
+    crate::fullscreen::leave("配置の切り替え");
     // 入れ替えの間は窓を隠しておく（新しい配置に無いものは、見回りの最後に出す）
     release_all(true);
     let floats: Vec<isize> = with_app(|app| {
@@ -943,8 +1205,9 @@ pub fn apply_set(set: LayoutSet) {
     save();
 }
 
-pub fn save_as(name: &str) {
-    with_app(|app| {
+/// 今の配置に名前を付けて保存する。ファイルに書けなければ、利用者に出す文
+pub fn save_as(name: &str) -> Result<(), String> {
+    let error = with_app(|app| {
         let layout = app.current_set();
         if let Some(n) = app.store.saved.iter_mut().find(|n| n.name == name) {
             n.layout = layout;
@@ -952,18 +1215,177 @@ pub fn save_as(name: &str) {
             app.store.saved.push(Named { name: name.to_string(), layout });
         }
         app.save();
-    });
-    tracing::info!("配置「{name}」を保存した");
+        app.save_error_text()
+    })
+    .flatten();
+    match error {
+        Some(e) => Err(format!("配置「{name}」\n{e}")),
+        None => {
+            tracing::info!("配置「{name}」を保存した");
+            Ok(())
+        }
+    }
 }
 
-pub fn overwrite(index: usize) {
-    with_app(|app| {
+/// 保存した配置を今の配置で上書きする。ファイルに書けなければ、利用者に出す文
+pub fn overwrite(index: usize) -> Result<(), String> {
+    let result = with_app(|app| {
         let layout = app.current_set();
-        if let Some(n) = app.store.saved.get_mut(index) {
+        let name = app.store.saved.get_mut(index).map(|n| {
             n.layout = layout;
+            n.name.clone()
+        })?;
+        app.save();
+        Some((name, app.save_error_text()))
+    })
+    .flatten();
+    match result {
+        Some((name, Some(e))) => Err(format!("配置「{name}」\n{e}")),
+        Some((name, None)) => {
+            tracing::info!("配置「{name}」を保存した");
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
+/// 保存した配置を名前で探し直す。`was` はメニューを出したときの番号（そこが同じ名前ならそれを使う）
+pub fn find_saved(name: &str, was: usize) -> Option<usize> {
+    with_app(|app| {
+        let saved = &app.store.saved;
+        if saved.get(was).is_some_and(|n| n.name == name) {
+            return Some(was);
+        }
+        saved.iter().position(|n| n.name == name)
+    })
+    .flatten()
+}
+
+/// 保存した配置の名前を変える
+pub fn rename_saved(index: usize, name: &str) -> Result<(), String> {
+    with_app(|app| {
+        app.store.rename_saved(index, name)?;
+        app.save();
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("今は変えられません".to_string()))
+}
+
+/// 保存した配置を上か下へ移す（先頭の 5 つが編集メニューの「配置 1〜5」）
+pub fn move_saved(index: usize, up: bool) {
+    with_app(|app| {
+        if app.store.move_saved(index, up) {
+            app.save();
+        }
+    });
+}
+
+// ---- タブと区画の操作 ----
+
+/// 全画面に出しているタブを動かす前に、枠へ戻す
+fn leave_fullscreen_of(key: &str, reason: &str) {
+    if with_app(|a| a.fullscreen.as_ref().is_some_and(|s| s.key == key)).unwrap_or(false) {
+        crate::fullscreen::leave(reason);
+    }
+}
+
+/// 区画の「再生中はこの区画を全画面にする」を入れ替える。印は配置の中で 1 区画だけ
+pub fn toggle_play_fullscreen(frame_hwnd: isize, pane: u64) {
+    with_app(|app| {
+        let Some(was) = app.frame(frame_hwnd).and_then(|f| f.root.pane(pane)).map(|p| p.play_fullscreen) else { return };
+        app.user_touched = true;
+        for f in &mut app.frames {
+            f.root.clear_play_fullscreen();
+        }
+        if let Some(p) = app.frame_mut(frame_hwnd).and_then(|f| f.root.pane_mut(pane)) {
+            p.play_fullscreen = !was;
         }
         app.save();
     });
+}
+
+/// 区画の `index` 番目のタブを前に出して、見える位置へ送り、焦点を移す
+pub fn select_tab(frame_hwnd: isize, pane: u64, index: usize) {
+    let panel = with_app(|app| {
+        app.user_touched = true;
+        app.last_pane = Some((frame_hwnd, pane));
+        let f = app.frame_mut(frame_hwnd)?;
+        f.root.set_active(pane, index);
+        // 前と同じタブを選んでも見える位置へ送る
+        f.tab_scroll.entry(pane).or_insert((0, usize::MAX)).1 = usize::MAX;
+        let key = f.root.pane(pane)?.active_title()?.to_string();
+        app.embedded_by_key(&key).map(|e| e.hwnd)
+    })
+    .flatten();
+    relayout(h(frame_hwnd));
+    if let Some(p) = panel {
+        host::activate_panel(h(p));
+    }
+    save();
+}
+
+/// 区画の操作の対象: キーの焦点がある窓を含む区画、無ければ最後に押した区画
+fn target_pane() -> Option<(isize, u64)> {
+    let focus = unsafe { GetFocus() };
+    with_app(|app| {
+        let focused = (!focus.0.is_null())
+            .then(|| app.embedded.values().find(|e| e.hwnd == raw(focus) || unsafe { IsChild(h(e.hwnd), focus).as_bool() }))
+            .flatten()
+            .and_then(|e| Some((e.frame, app.frame(e.frame)?.root.pane_of(&e.key)?)));
+        focused.or_else(|| app.last_pane.filter(|(fr, p)| app.frame(*fr).is_some_and(|f| f.root.pane(*p).is_some())))
+    })
+    .flatten()
+}
+
+/// 編集メニューの区画の操作
+pub fn pane_op(op: PaneOp) {
+    let Some((frame_hwnd, pane)) = target_pane() else {
+        tracing::info!("「{}」の対象の区画が無い（パネルか見出しを 1 回押してから使う）", op.menu_name());
+        return;
+    };
+    match op {
+        PaneOp::NextTab | PaneOp::PrevTab => {
+            let step = if op == PaneOp::NextTab { 1 } else { -1 };
+            let index = with_app(|app| {
+                let mut root = app.frame(frame_hwnd)?.root.clone();
+                root.cycle_active(pane, step)?;
+                root.pane(pane).map(|p| p.active)
+            })
+            .flatten();
+            match index {
+                Some(i) => select_tab(frame_hwnd, pane, i),
+                None => tracing::info!("「{}」: この区画のタブは 1 枚以下", op.menu_name()),
+            }
+        }
+        PaneOp::Maximize => {
+            with_app(|app| {
+                app.user_touched = true;
+                app.last_pane = Some((frame_hwnd, pane));
+            });
+            frame::toggle_maximize(h(frame_hwnd), pane);
+        }
+        PaneOp::MoveToNextPane => {
+            let plan = with_app(|app| {
+                let f = app.frame(frame_hwnd)?;
+                let key = f.root.pane(pane)?.active_title()?.to_string();
+                let next = f.root.next_pane(pane)?;
+                Some((key, next))
+            })
+            .flatten();
+            let Some((key, next)) = plan else {
+                tracing::info!("「{}」: 移す先の区画か、移すタブが無い", op.menu_name());
+                return;
+            };
+            with_app(|app| {
+                app.user_touched = true;
+                app.last_pane = Some((frame_hwnd, next));
+            });
+            move_tab(&key, pane, Drop { frame: frame_hwnd, target: Target::Pane(next), dock: Dock::Center });
+            if let Some(p) = with_app(|app| app.embedded_by_key(&key).map(|e| e.hwnd)).flatten() {
+                host::activate_panel(h(p));
+            }
+        }
+    }
 }
 
 pub fn delete_saved(index: usize) {

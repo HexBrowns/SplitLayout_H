@@ -15,6 +15,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{self, with_app, Mouse};
+use crate::colors::{GUIDE, GUIDE_EDGE, GUIDE_HOT, GUIDE_HOT_MARK, GUIDE_MARK, PREVIEW, PREVIEW_EDGE};
 use crate::frame::{self, FrameKind};
 use crate::host::{self, h};
 use crate::model::{self, Dock, Rect, Target};
@@ -88,6 +89,15 @@ enum Outcome {
 /// カーソルが動いた（画面座標）
 pub fn update(pt: POINT) {
     let outcome = with_app(|app| {
+        // 全画面の窓の上は、落とし先にしない（下に隠れた枠へ入れない）
+        if crate::fullscreen::covers(app, pt) {
+            if let Mouse::Dragging(session) = &mut app.mouse {
+                session.drop = None;
+                session.outside = false;
+                session.drawn = None;
+            }
+            return Outcome::Hide;
+        }
         let crate::app::App { mouse, frames, .. } = app;
         let Mouse::Dragging(session) = mouse else { return Outcome::Nothing };
 
@@ -309,19 +319,6 @@ pub fn destroy_overlay() {
     }
     PIXELS.with(|p| *p.borrow_mut() = Vec::new());
 }
-
-/// 乗算済みの ARGB
-const fn argb(a: u32, r: u32, g: u32, b: u32) -> u32 {
-    (a << 24) | ((r * a / 255) << 16) | ((g * a / 255) << 8) | (b * a / 255)
-}
-
-const PREVIEW: u32 = argb(0x60, 0x3a, 0x8e, 0xe6);
-const PREVIEW_EDGE: u32 = argb(0xE0, 0x3a, 0x8e, 0xe6);
-const GUIDE: u32 = argb(0xE8, 0x2c, 0x2c, 0x2c);
-const GUIDE_EDGE: u32 = argb(0xFF, 0x80, 0x80, 0x80);
-const GUIDE_MARK: u32 = argb(0xFF, 0x3a, 0x8e, 0xe6);
-const GUIDE_HOT: u32 = argb(0xF0, 0x3a, 0x8e, 0xe6);
-const GUIDE_HOT_MARK: u32 = argb(0xFF, 0xF0, 0xF0, 0xF0);
 
 fn fill(buf: &mut [u32], w: i32, hgt: i32, r: Rect, c: u32) {
     let l = r.l.clamp(0, w);

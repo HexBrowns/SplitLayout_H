@@ -9,10 +9,14 @@
 //! 編集の API（`call_edit_section` 等）は使わない。
 
 mod app;
+mod colors;
 mod drag;
 mod frame;
+mod fullscreen;
+mod gather;
 mod check;
 mod guard;
+mod help;
 mod host;
 pub mod ident;
 mod menu;
@@ -22,6 +26,7 @@ mod model_fuzz;
 #[cfg(test)]
 mod win_harness;
 pub mod store;
+mod tooltip;
 
 use std::sync::atomic::Ordering;
 
@@ -31,10 +36,9 @@ use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow, PostMessageW};
 
-use crate::app::{App, Frame, Mouse, MAIN_FRAME};
+use crate::app::{App, Frame, PaneOp, MAIN_FRAME};
 use crate::frame::FrameKind;
 use crate::host::{h, raw};
-use crate::model::Layout;
 
 const NAME: &str = "分割レイアウト";
 /// 編集メニューの「配置 N に切り替え」の数
@@ -52,7 +56,7 @@ impl aviutl2::raw_window_handle::HasWindowHandle for BorrowedHwnd {
     }
 }
 
-fn post_to_main_frame(msg: u32, wp: usize) {
+pub(crate) fn post_to_main_frame(msg: u32, wp: usize) {
     let f = MAIN_FRAME.load(Ordering::Acquire);
     if f != 0 {
         unsafe {
@@ -118,6 +122,11 @@ impl aviutl2::generic::GenericPlugin for SplitLayout {
         app::post_scan();
     }
 
+    fn event_change_edit_state(&mut self) {
+        // イベント用のスレッドから呼ばれる。状態は主の枠のメッセージで、UI スレッドから読む
+        post_to_main_frame(app::WM_APP_EDIT_STATE, 0);
+    }
+
     fn register(&mut self, registry: &mut aviutl2::generic::HostAppHandle) {
         // 抜けるときに初期化の時間をログに出す（`InitTimeLog`）
         let _init_time = InitTimeLog::start(self.init_new_time);
@@ -126,6 +135,8 @@ impl aviutl2::generic::GenericPlugin for SplitLayout {
             tracing::error!("本体のメイン窓が取れないので、分割レイアウトを使えない");
             return;
         };
+        // 本体の配色とフォントは、枠を作る前に読む
+        colors::load_from_host();
         let Some(frame) = frame::create_main(NAME) else {
             tracing::error!("枠の窓を作れなかった");
             return;
@@ -135,28 +146,19 @@ impl aviutl2::generic::GenericPlugin for SplitLayout {
             tracing::error!("枠を登録できなかった: {e}");
         }
 
-        let loaded = store::load(&store::path());
+        let path = store::path();
+        let loaded = store::load(&path);
         if let Some(m) = &loaded.message {
             tracing::warn!("{m}");
         }
         let root = loaded.store.current.main.clone();
-        app::install(App {
-            main_window: main,
-            store: loaded.store,
-            writable: loaded.writable,
-            frames: vec![Frame {
-                hwnd: raw(frame),
-                kind: FrameKind::Main,
-                root,
-                maximized: None,
-                layout: Layout::default(),
-                tabs: Vec::new(),
-            }],
-            embedded: Default::default(),
-            seen: Default::default(),
-            mouse: Mouse::None,
-            suspended: false,
-        });
+        let writable = loaded.writable;
+        let frames = vec![Frame::new(raw(frame), FrameKind::Main, root)];
+        app::install(App::new(main, loaded.store, writable, path, frames));
+        // 保存を止めている起動は、始めから下端の帯を出す
+        if !writable {
+            post_to_main_frame(app::WM_APP_RELAYOUT, 0);
+        }
         if !host::hook_main(h(main)) {
             tracing::warn!("メイン窓を見張れない。終了の前に分離の窓へ戻せないので、配置を自分で戻してから終了してください");
         }
@@ -174,7 +176,14 @@ impl aviutl2::generic::GenericPlugin for SplitLayout {
                 post_to_main_frame(app::WM_APP_SWITCH, i)
             });
         }
+        registry.register_edit_menu(&format!("{NAME}\\直前の配置に戻す"), || post_to_main_frame(app::WM_APP_RESTORE, 0));
+        for op in PaneOp::ALL {
+            registry.register_edit_menu(&format!("{NAME}\\{}", op.menu_name()), move || {
+                post_to_main_frame(app::WM_APP_PANE_OP, op as usize)
+            });
+        }
         registry.register_edit_menu(&format!("{NAME}\\別窓を開く"), || post_to_main_frame(app::WM_APP_OPEN_FLOAT, 1));
+        registry.register_edit_menu(&format!("{NAME}\\自作プラグインの窓を 1 つの別窓にまとめる"), || post_to_main_frame(app::WM_APP_GATHER, 0));
 
         if unsafe { GetModuleHandleW(windows::core::w!("DockLayout.aux2")) }.is_ok() {
             tracing::warn!("ドッキング配置（DockLayout）が入っている。どちらも本体の窓のドラッグを受け持つので、同時には使わないでください");
@@ -186,6 +195,7 @@ impl aviutl2::generic::GenericPlugin for SplitLayout {
 impl Drop for SplitLayout {
     fn drop(&mut self) {
         // 本体の窓を元に戻してから、こちらの窓とフックを片付ける（DLL が外れた後に手続きが呼ばれないように）
+        fullscreen::leave("プラグインの終了");
         app::release_all(false);
         let (main, floats) = app::with_app(|a| {
             let floats: Vec<isize> = a.frames.iter().filter(|f| f.kind == FrameKind::Float).map(|f| f.hwnd).collect();
@@ -202,12 +212,15 @@ impl Drop for SplitLayout {
         }
         host::uninstall((main != 0).then(|| h(main)));
         drag::destroy_overlay();
+        help::destroy();
+        tooltip::destroy_all();
         let frame = MAIN_FRAME.swap(0, Ordering::AcqRel);
         unsafe {
             if frame != 0 && IsWindow(Some(h(frame))).as_bool() {
                 let _ = DestroyWindow(h(frame));
             }
         }
+        fullscreen::unregister_class();
         frame::unregister_class();
         frame::delete_fonts();
         let _ = app::take();

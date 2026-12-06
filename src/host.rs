@@ -235,7 +235,7 @@ pub fn set_target(hwnd: isize, rect: RECT) {
     });
 }
 
-fn forget_target(hwnd: isize) {
+pub fn forget_target(hwnd: isize) {
     TARGETS.with(|t| {
         t.borrow_mut().remove(&hwnd);
     });
@@ -388,6 +388,19 @@ pub fn move_to_frame(e: &mut Embedded, frame: HWND) {
     e.frame = raw(frame);
 }
 
+/// 親だけを付け替える（全画面の窓との行き来）
+pub fn reparent(hwnd: HWND, parent: HWND) -> bool {
+    with_our_move(|| unsafe { SetParent(hwnd, Some(parent)).is_ok() })
+}
+
+/// 親の中のこの位置へ置き、本体が動かしに来たら押し返す
+pub fn fill(hwnd: HWND, r: RECT) {
+    set_target(raw(hwnd), r);
+    with_our_move(|| unsafe {
+        let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    });
+}
+
 /// 本体の分離の窓に戻す。`at` があれば、そこ（画面座標）を左上にして出す。
 /// `hide` なら DWM のクロークで隠したまま戻す（終了・切り替えの間に窓がばらけて見えないように）
 pub fn release(e: &Embedded, at: Option<POINT>, hide: bool) {
@@ -478,6 +491,8 @@ unsafe fn panel_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: us
             }
         }
         WM_MOUSEACTIVATE => activate_panel(hwnd),
+        // 全画面の間の Esc で戻す。キーは本体へもそのまま渡す（再生は本体の扱いのまま）
+        WM_KEYDOWN if wp.0 == 0x1B => crate::fullscreen::post_escape(key),
         WM_SETFOCUS if HIDDEN_BY_US.with(|s| s.borrow().contains(&key)) => app::post_front(key, 3),
         WM_SHOWWINDOW if !OUR_MOVE.with(|c| c.get()) => app::post_refresh_for_panel(key),
         WM_SETTEXT => app::post_refresh_for_panel(key),

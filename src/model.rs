@@ -42,6 +42,9 @@ pub struct Pane {
     pub tabs: Vec<String>,
     #[serde(default)]
     pub active: usize,
+    /// 再生の間、この区画の前のタブを全画面に出す（配置の中で 1 区画だけ。`fullscreen`）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub play_fullscreen: bool,
     #[serde(skip, default = "next_id")]
     pub id: u64,
 }
@@ -88,7 +91,7 @@ const RATIO_MAX: f32 = 0.95;
 
 impl Pane {
     pub fn new(tabs: Vec<String>) -> Self {
-        Self { tabs, active: 0, id: next_id() }
+        Self { tabs, active: 0, play_fullscreen: false, id: next_id() }
     }
 
     pub fn active_title(&self) -> Option<&str> {
@@ -171,6 +174,17 @@ impl Node {
         match self {
             Node::Split(s) => s.a.first_pane_id(),
             Node::Pane(p) => p.id,
+        }
+    }
+
+    /// すべての区画の全画面の印を外す
+    pub fn clear_play_fullscreen(&mut self) {
+        match self {
+            Node::Split(s) => {
+                s.a.clear_play_fullscreen();
+                s.b.clear_play_fullscreen();
+            }
+            Node::Pane(p) => p.play_fullscreen = false,
         }
     }
 
@@ -352,6 +366,24 @@ impl Node {
         let a_new = (avail_new * t.ratio).round();
         t.a.keep(axis, edge, a_old, a_new, gap);
         t.b.keep(axis, edge, b_old, avail_new - a_new, gap);
+    }
+
+    /// 区画の前のタブを `step` 個先（負なら前）に切り替える（端は回り込む）。切り替わった後のタブの鍵。タブが 1 枚以下なら None
+    pub fn cycle_active(&mut self, pane: u64, step: isize) -> Option<String> {
+        let p = self.pane_mut(pane)?;
+        let n = p.tabs.len() as isize;
+        if n < 2 {
+            return None;
+        }
+        p.active = (p.active as isize + step).rem_euclid(n) as usize;
+        p.active_title().map(|s| s.to_string())
+    }
+
+    /// 木の並び順で次の区画（端は回り込む）。区画が 1 つなら None
+    pub fn next_pane(&self, pane: u64) -> Option<u64> {
+        let panes = self.panes();
+        let i = panes.iter().position(|p| p.id == pane)?;
+        (panes.len() > 1).then(|| panes[(i + 1) % panes.len()].id)
     }
 
     /// 区画の中でタブの順を変える
@@ -876,6 +908,43 @@ mod tests {
         let cw = l2.pane_box(moved.pane_of("C").unwrap()).unwrap().rect.w();
         assert_eq!(bw, cw);
         assert!(bw > 500);
+    }
+
+    #[test]
+    fn cycle_tabs_and_next_pane() {
+        let mut n = pane(&["A", "B", "C"]);
+        let a = n.first_pane_id();
+        n.set_active(a, 0);
+        assert_eq!(n.cycle_active(a, 1).as_deref(), Some("B"));
+        assert_eq!(n.cycle_active(a, -1).as_deref(), Some("A"));
+        assert_eq!(n.cycle_active(a, -1).as_deref(), Some("C"), "端は回り込む");
+        assert_eq!(n.cycle_active(a, 1).as_deref(), Some("A"));
+        assert_eq!(n.next_pane(a), None, "区画が 1 つ");
+        n.insert(Target::Pane(a), "D", Dock::Right);
+        let d = n.pane_of("D").unwrap();
+        assert_eq!(n.next_pane(a), Some(d));
+        assert_eq!(n.next_pane(d), Some(a));
+        assert_eq!(n.cycle_active(d, 1), None, "タブが 1 枚");
+        assert_eq!(n.next_pane(999_999), None);
+    }
+
+    #[test]
+    fn halving_splitter() {
+        let mut n = pane(&["A"]);
+        let a = n.first_pane_id();
+        n.insert(Target::Pane(a), "B", Dock::Right);
+        let l = layout(&n, Rect::new(0, 0, 1008, 100), 20, 8, None);
+        let sp = l.splitters[0];
+        n.set_ratio_keeping(sp.id, 0.8, sp.span.w(), 8);
+        n.set_ratio_keeping(sp.id, 0.5, sp.span.w(), 8);
+        let w = widths_gap(&n, 1008, 8);
+        assert_eq!(w, vec![500, 500]);
+    }
+
+    fn widths_gap(n: &Node, w: i32, gap: i32) -> Vec<i32> {
+        let mut v: Vec<Rect> = layout(n, Rect::new(0, 0, w, 100), 20, gap, None).panes.iter().map(|p| p.rect).collect();
+        v.sort_by_key(|r| r.l);
+        v.iter().map(|r| r.w()).collect()
     }
 
     #[test]
